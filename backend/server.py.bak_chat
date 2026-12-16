@@ -1,0 +1,932 @@
+from __future__ import annotations
+
+import base64
+import hashlib
+import io
+import json
+import os
+import re
+import shutil
+import sqlite3
+import subprocess
+import tempfile
+import urllib.error
+import urllib.request
+import wave
+from datetime import datetime
+from http.server import SimpleHTTPRequestHandler, ThreadingHTTPServer
+from pathlib import Path
+from typing import Dict, List, Optional, Tuple
+from urllib.parse import unquote
+
+BASE_DIR = Path(__file__).resolve().parent.parent
+UI_FILE = BASE_DIR / "ui" / "index.html"
+ASSETS_DIR = BASE_DIR / "assets"
+TTS_CACHE_DIR = Path(tempfile.gettempdir()) / "mia_tts_cache"
+DB_PATH = Path(os.path.expanduser("~/.local/share/mia_assistant/mia_memory.db"))
+HOST = "127.0.0.1"
+PORT = 8765
+
+DEFAULT_GEMINI_API_KEY = "AQ.Ab8RN6KrX57q0nJLVRjms-gVngdVs3C5Y3gcsSCHQOTMTTxO1g"
+GEMINI_API_KEY = (os.environ.get("GEMINI_API_KEY") or DEFAULT_GEMINI_API_KEY).strip()
+GEMINI_MODEL = (os.environ.get("GEMINI_MODEL") or "gemini-3.5-flash-lite").strip()
+GEMINI_TTS_MODEL = (os.environ.get("GEMINI_TTS_MODEL") or "gemini-3.8-flash-lite-tts").strip()
+GEMINI_BASE_URLS = [u.strip() for u in (os.environ.get("GEMINI_BASE_URL") or "").split(",") if u.strip()] or [
+    "https://generativelanguage.googleapis.com/v1beta/models/{model}:generateContent",
+]
+
+GEMINI_VOICES = [
+    {"id": "Kore", "label": "Kore — Natural (Gemini)"},
+    {"id": "Aoede", "label": "Aoede — Ekspresif (Gemini)"},
+    {"id": "Leda", "label": "Leda — Tenang & Jelas (Gemini)"},
+    {"id": "Puck", "label": "Puck — Ceria & Ringan (Gemini)"},
+    {"id": "Fenrir", "label": "Fenrir — Tegas (Gemini)"},
+    {"id": "Charon", "label": "Charon — Dalam & Tenang (Gemini)"},
+    {"id": "Zephyr", "label": "Zephyr — Cerah (Gemini)"},
+]
+
+CHARACTER_VOICES = [
+    {"id": "mia_ceria", "label": "Mia Ceria", "desc": "Hangat dan ceria, seperti teman dekat",
+     "voice": "Leda", "rate": 196,
+     "style": "Ceria, hangat, dan bersemangat seperti teman dekat. Bahasa Indonesia santai dengan logat Jakarta."},
+    {"id": "kakak_lembut", "label": "Kakak Lembut", "desc": "Pelan, menenangkan, sabar",
+     "voice": "Vindemiatrix", "rate": 166,
+     "style": "Lembut dan menenangkan, tempo pelan, seperti kakak yang sabar. Bahasa Indonesia baku yang ramah."},
+    {"id": "profesional", "label": "Profesional", "desc": "Tegas, jelas, seperti pembawa berita",
+     "voice": "Kore", "rate": 182,
+     "style": "Tegas, jelas, dan profesional seperti pembawa berita. Artikulasi bahasa Indonesia baku."},
+    {"id": "mas_santai", "label": "Mas Santai", "desc": "Ramah, santai, logat Jawa ringan",
+     "voice": "Achird", "rate": 178,
+     "style": "Santai dan ramah, logat Jawa Tengah yang ringan, sesekali terdengar tersenyum."},
+    {"id": "pak_dosen", "label": "Pak Dosen", "desc": "Dalam, tenang, berwibawa",
+     "voice": "Charon", "rate": 170,
+     "style": "Suara dalam, tenang, dan berwibawa seperti dosen senior yang menjelaskan dengan sabar."},
+    {"id": "si_semangat", "label": "Si Semangat", "desc": "Energik seperti MC acara",
+     "voice": "Fenrir", "rate": 206,
+     "style": "Sangat bersemangat dan energik seperti MC acara. Tempo cepat, intonasi naik-turun jelas."},
+]
+CHARACTER_BY_ID = {c["id"]: c for c in CHARACTER_VOICES}
+LEGACY_VOICE_ALIASES = {
+    "id_natural": "profesional", "id_soft": "kakak_lembut", "id_bright": "mia_ceria",
+    "en_natural": "profesional", "en_warm": "kakak_lembut", "en_clear": "profesional",
+}
+
+SKIP_DIRS = {
+    "Library", ".Trash", ".git", ".svn", ".hg", "node_modules", "__pycache__",
+    ".venv", "venv", "env", "Caches", "Containers", "Group Containers", "CloudStorage",
+}
+
+NOISE_WORDS = {
+    "bisa", "boleh", "tolong", "dong", "ya", "nih", "saya", "aku", "gue", "gw",
+    "cari", "carikan", "temukan", "cek", "lihat", "daftar", "tampilkan",
+    "baca", "bacakan", "ringkas", "ringkaskan", "bantu", "tentang",
+    "file", "berkas", "dokumen", "ppt", "pptx", "word", "doc", "docx",
+    "pdf", "excel", "xls", "xlsx", "terbaru", "recent", "latest",
+    "yang", "di", "ke", "dari", "semua", "seluruh", "folder", "direktori",
+    "user", "akun", "lokal", "mac", "ini", "itu", "baru", "dibuat",
+    "diubah", "terakhir", "paling",
+}
+
+READABLE_EXTS = {
+    ".txt", ".md", ".markdown", ".csv", ".tsv", ".json", ".yaml", ".yml",
+    ".xml", ".html", ".htm", ".py", ".js", ".ts", ".jsx", ".tsx", ".css",
+    ".sh", ".sql", ".log", ".ini", ".toml", ".rtf",
+}
+
+
+def get_db() -> sqlite3.Connection:
+    DB_PATH.parent.mkdir(parents=True, exist_ok=True)
+    conn = sqlite3.connect(str(DB_PATH), check_same_thread=False)
+    conn.row_factory = sqlite3.Row
+    conn.execute("PRAGMA journal_mode=WAL;")
+    conn.execute(
+        """
+        CREATE TABLE IF NOT EXISTS user_profile (
+            key TEXT PRIMARY KEY,
+            value TEXT NOT NULL,
+            updated_at TEXT NOT NULL
+        )
+        """
+    )
+    conn.execute(
+        """
+        CREATE TABLE IF NOT EXISTS chat_history (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            role TEXT NOT NULL,
+            content TEXT NOT NULL,
+            created_at TEXT NOT NULL
+        )
+        """
+    )
+    conn.execute(
+        """
+        CREATE TABLE IF NOT EXISTS indexed_files (
+            path TEXT PRIMARY KEY,
+            name TEXT NOT NULL,
+            ext TEXT NOT NULL,
+            size_bytes INTEGER NOT NULL,
+            modified_at TEXT NOT NULL,
+            mtime REAL NOT NULL,
+            snippet TEXT NOT NULL
+        )
+        """
+    )
+    conn.commit()
+    return conn
+
+
+def remember_user_facts(prompt_text: str) -> None:
+    text = (prompt_text or "").strip()
+    if not text:
+        return
+    now = datetime.now().isoformat(timespec="seconds")
+    conn = get_db()
+    patterns = [
+        r"\bnama\s+(?:saya|aku|gue|gw)\s+(?:adalah\s+)?([A-Za-z][A-Za-z0-9 .'-]{1,40})",
+        r"\bpanggil\s+(?:saya|aku|gue|gw)\s+([A-Za-z][A-Za-z0-9 .'-]{1,40})",
+        r"\bi'?m\s+([A-Za-z][A-Za-z0-9 .'-]{1,30})",
+        r"\bmy\s+name\s+is\s+([A-Za-z][A-Za-z0-9 .'-]{1,40})",
+    ]
+    for pat in patterns:
+        m = re.search(pat, text, flags=re.IGNORECASE)
+        if m:
+            raw_name = re.split(r"[,.;!?\n]|\b(?:dan|yang|di|dari|saya|aku)\b", m.group(1).strip(), maxsplit=1)[0].strip()
+            if raw_name:
+                conn.execute(
+                    "INSERT INTO user_profile(key, value, updated_at) VALUES(?, ?, ?) "
+                    "ON CONFLICT(key) DO UPDATE SET value=excluded.value, updated_at=excluded.updated_at",
+                    ("name", raw_name, now),
+                )
+    conn.commit()
+    conn.close()
+
+
+def save_chat_turn(role: str, content: str) -> None:
+    clean = (content or "").strip()
+    if not clean:
+        return
+    now = datetime.now().isoformat(timespec="seconds")
+    conn = get_db()
+    conn.execute(
+        "INSERT INTO chat_history(role, content, created_at) VALUES(?, ?, ?)",
+        (role, clean[:4000], now),
+    )
+    conn.commit()
+    conn.close()
+
+
+def get_memory_context(limit: int = 8) -> str:
+    conn = get_db()
+    prof_rows = conn.execute("SELECT key, value FROM user_profile").fetchall()
+    chat_rows = conn.execute(
+        "SELECT role, content FROM chat_history ORDER BY id DESC LIMIT ?",
+        (max(1, limit),),
+    ).fetchall()
+    conn.close()
+
+    lines: List[str] = []
+    if prof_rows:
+        facts = ", ".join(f"{r['key']}: {r['value']}" for r in prof_rows)
+        lines.append(f"[Memori Profil Pengguna] {facts}")
+    if chat_rows:
+        ordered = list(reversed(chat_rows))
+        hist = "\n".join(f"- {r['role']}: {r['content'][:300]}" for r in ordered)
+        lines.append(f"[Riwayat Chat Terbaru]\n{hist}")
+    return "\n\n".join(lines)
+
+
+def sync_file_index(root_dir: str = "~", max_files: int = 2500) -> int:
+    base_path = Path(os.path.expanduser(root_dir or "~")).resolve()
+    if not base_path.exists():
+        return 0
+    conn = get_db()
+    indexed = 0
+    for current_root, dirs, files in os.walk(base_path, topdown=True, followlinks=False):
+        dirs[:] = [d for d in dirs if d not in SKIP_DIRS and not d.startswith(".DS_Store")]
+        for fname in files:
+            if fname.startswith("."):
+                continue
+            full_path = Path(current_root) / fname
+            try:
+                st = full_path.stat()
+            except OSError:
+                continue
+            ext = full_path.suffix.lower()
+            snippet = ""
+            if ext in READABLE_EXTS and st.st_size <= 500_000:
+                try:
+                    snippet = full_path.read_text(encoding="utf-8", errors="ignore")[:1500]
+                except Exception:
+                    snippet = ""
+            conn.execute(
+                "INSERT INTO indexed_files(path, name, ext, size_bytes, modified_at, mtime, snippet) "
+                "VALUES(?, ?, ?, ?, ?, ?, ?) "
+                "ON CONFLICT(path) DO UPDATE SET name=excluded.name, ext=excluded.ext, "
+                "size_bytes=excluded.size_bytes, modified_at=excluded.modified_at, "
+                "mtime=excluded.mtime, snippet=excluded.snippet",
+                (
+                    str(full_path),
+                    fname,
+                    ext,
+                    st.st_size,
+                    datetime.fromtimestamp(st.st_mtime).strftime("%Y-%m-%d %H:%M"),
+                    st.st_mtime,
+                    snippet,
+                ),
+            )
+            indexed += 1
+            if indexed >= max_files:
+                break
+        if indexed >= max_files:
+            break
+    conn.commit()
+    conn.close()
+    return indexed
+
+
+def get_mac_cpu_usage() -> Dict:
+    cores = os.cpu_count() or 1
+    try:
+        out = subprocess.check_output(["ps", "-A", "-o", "%cpu"], text=True, timeout=4)
+        total_raw = sum(float(x.strip()) for x in out.splitlines()[1:] if x.strip())
+        pct = round(min(100.0, total_raw / max(1, cores)), 1)
+        return {"cpu_percent": pct, "cores": cores}
+    except Exception:
+        return {"cpu_percent": 0.0, "cores": cores}
+
+
+def get_mac_storage_info() -> Dict:
+    usage = shutil.disk_usage("/")
+    total_gb = round(usage.total / (1024 ** 3), 1)
+    used_gb = round(usage.used / (1024 ** 3), 1)
+    free_gb = round(usage.free / (1024 ** 3), 1)
+    used_pct = round((usage.used / usage.total) * 100, 1) if usage.total else 0.0
+    return {
+        "total_gb": total_gb,
+        "used_gb": used_gb,
+        "free_gb": free_gb,
+        "used_percent": used_pct,
+    }
+
+
+def get_system_snapshot() -> Dict:
+    cpu = get_mac_cpu_usage()
+    storage = get_mac_storage_info()
+    summary = (
+        f"CPU: {cpu['cpu_percent']}% ({cpu['cores']} core) · "
+        f"Storage: {storage['used_gb']}/{storage['total_gb']} GB ({storage['used_percent']}% terpakai, sisa {storage['free_gb']} GB)"
+    )
+    return {
+        "ok": True,
+        "cpu": cpu,
+        "storage": storage,
+        "summary": summary,
+    }
+
+
+def list_macos_voices() -> List[Dict]:
+    try:
+        out = subprocess.check_output(["say", "-v", "?"], text=True, timeout=5)
+    except Exception:
+        return []
+    voices: List[Dict] = []
+    for raw_line in out.splitlines():
+        line = raw_line.strip()
+        if not line or "#" not in line:
+            continue
+        left, desc = line.split("#", 1)
+        parts = left.strip().split()
+        locale_part = parts[-1] if parts else ""
+        name_part = left.strip()[: len(left.strip()) - len(locale_part)].strip()
+        if name_part:
+            voices.append({
+                "name": name_part,
+                "locale": locale_part.replace("_", "-"),
+                "description": desc.strip(),
+            })
+    return voices
+
+
+def looks_english(text: str) -> bool:
+    t = (text or "").lower()
+    indonesian_markers = {
+        "halo", "yang", "dan", "ini", "itu", "saya", "kamu", "anda", "bisa",
+        "tidak", "ada", "untuk", "dengan", "dari", "ke", "di", "file", "berkas",
+        "terbaru", "suara", "asisten", "tolong", "apa", "kabar", "hari", "kerja",
+    }
+    words = re.findall(r"[a-z']+", t)
+    if not words:
+        return False
+    id_hits = sum(1 for w in words if w in indonesian_markers)
+    return id_hits == 0 and len(words) >= 2
+
+
+def resolve_voice_target(requested: str, text: str) -> str:
+    voices = list_macos_voices()
+    names = [v["name"] for v in voices]
+    if not names:
+        return "Damayanti"
+
+    req = (requested or "").strip()
+    if req.lower().startswith("macos:"):
+        req = req.split(":", 1)[1].strip()
+
+    for n in names:
+        if req and n.lower() == req.lower():
+            return n
+    for n in names:
+        if req and req.lower() in n.lower():
+            return n
+
+    if looks_english(text):
+        en = [v["name"] for v in voices if v["locale"].lower().startswith("en")]
+        if en:
+            return "Samantha" if "Samantha" in en else en[0]
+    idv = [v["name"] for v in voices if v["locale"].lower().startswith("id")]
+    return idv[0] if idv else "Damayanti"
+
+
+LAST_TTS_ERROR = ""
+
+
+def _pcm_to_wav(pcm: bytes, rate: int = 24000) -> bytes:
+    buf = io.BytesIO()
+    with wave.open(buf, "wb") as w:
+        w.setnchannels(1)
+        w.setsampwidth(2)
+        w.setframerate(rate)
+        w.writeframes(pcm)
+    return buf.getvalue()
+
+
+def synthesize_gemini_speech(text: str, voice_name: str, style: str = "") -> Tuple[Optional[bytes], str, str]:
+    global LAST_TTS_ERROR
+    if not GEMINI_API_KEY:
+        LAST_TTS_ERROR = "GEMINI_API_KEY belum diisi"
+        print("[tts] GEMINI_API_KEY kosong -> pakai suara macOS")
+        return None, "audio/wav", voice_name
+
+    clean_voice = (voice_name or "Kore").strip()
+    models_to_try = []
+    for m in (GEMINI_TTS_MODEL, "gemini-3.8-flash-tts"):
+        if m and m not in models_to_try:
+            models_to_try.append(m)
+
+    attempts = [True, False] if style else [False]
+    urls = [t.format(model=m) for m in models_to_try for t in GEMINI_BASE_URLS]
+    for url in urls:
+        m = url.split("/models/")[-1].split(":")[0]
+        host = url.split("/")[2]
+        for with_style in attempts:
+            part: Dict = {"text": text}
+            if with_style:
+                part["speech_metadata"] = {"style": style}
+            payload = {
+                "contents": [{"role": "user", "parts": [part]}],
+                "generationConfig": {
+                    "responseModalities": ["AUDIO"],
+                    "speechConfig": {"voiceConfig": {"prebuiltVoiceConfig": {"voiceName": clean_voice}}},
+                },
+            }
+            req = urllib.request.Request(
+                url,
+                data=json.dumps(payload).encode("utf-8"),
+                headers={"Content-Type": "application/json", "x-goog-api-key": GEMINI_API_KEY},
+                method="POST",
+            )
+            try:
+                with urllib.request.urlopen(req, timeout=25) as resp:
+                    data = json.loads(resp.read().decode("utf-8"))
+                candidates = data.get("candidates") or []
+                parts = ((candidates[0].get("content") or {}).get("parts") or []) if candidates else []
+                for p in parts:
+                    if not isinstance(p, dict):
+                        continue
+                    inline = p.get("inlineData") or p.get("inline_data") or {}
+                    b64 = inline.get("data")
+                    mime = inline.get("mimeType") or inline.get("mime_type") or "audio/wav"
+                    if b64:
+                        raw = base64.b64decode(b64)
+                        if mime.lower().startswith("audio/l16"):
+                            m_rate = re.search(r"rate=(\d+)", mime)
+                            raw = _pcm_to_wav(raw, int(m_rate.group(1)) if m_rate else 24000)
+                            mime = "audio/wav"
+                        return raw, mime, f"Gemini:{clean_voice}"
+            except urllib.error.HTTPError as exc:
+                detail = exc.read().decode("utf-8", errors="ignore")[:200]
+                LAST_TTS_ERROR = f"{host} {m} HTTP {exc.code}: {detail[:120]}"
+                print(f"[tts] {host} {m} HTTP {exc.code} (style={with_style}): {detail}")
+                if exc.code in (401, 403, 404):
+                    break
+            except Exception as exc:
+                LAST_TTS_ERROR = f"{host} {m} gagal: {exc}"
+                print(f"[tts] {host} {m} gagal: {exc}")
+
+    return None, "audio/wav", clean_voice
+
+
+def synthesize_macos_voice_wav(text: str, requested_voice: str, rate_wpm: int = 185) -> Tuple[Optional[bytes], str, str]:
+    voice_name = resolve_voice_target(requested_voice, text)
+    safe_wpm = max(130, min(250, int(rate_wpm or 185)))
+    TTS_CACHE_DIR.mkdir(parents=True, exist_ok=True)
+    digest = hashlib.sha256(f"wav|{voice_name}|{safe_wpm}|{text}".encode("utf-8")).hexdigest()[:20]
+    out_wav = TTS_CACHE_DIR / f"{digest}.wav"
+    if not out_wav.exists() or out_wav.stat().st_size == 0:
+        cmd = [
+            "say",
+            "-v",
+            voice_name,
+            "-r",
+            str(safe_wpm),
+            "-o",
+            str(out_wav),
+            "--data-format=LEI16@22050",
+            text,
+        ]
+        try:
+            subprocess.run(cmd, check=True, timeout=15)
+        except Exception:
+            return None, "audio/wav", voice_name
+    if out_wav.exists() and out_wav.stat().st_size > 0:
+        return out_wav.read_bytes(), "audio/wav", f"{voice_name} ({digest[:8]}.wav)"
+    return None, "audio/wav", voice_name
+
+
+def synthesize_speech_bytes(text: str, voice_choice: str = "mia_ceria", rate_wpm: int = 185) -> Tuple[Optional[bytes], str, str]:
+    clean = re.sub(r"\s+", " ", (text or "")).strip()[:500]
+    if not clean:
+        return None, "audio/wav", ""
+
+    choice = (voice_choice or "mia_ceria").strip()
+    key = LEGACY_VOICE_ALIASES.get(choice.lower(), choice.lower())
+    char = CHARACTER_BY_ID.get(key)
+
+    if char:
+        gem_voice, style, adj_rate, mac_voice = char["voice"], char["style"], char["rate"], ""
+    else:
+        raw_voices = {v["id"].lower(): v["id"] for v in GEMINI_VOICES}
+        gem_voice, style, adj_rate, mac_voice = raw_voices.get(key, ""), "", rate_wpm, choice
+
+    if gem_voice:
+        g_bytes, mime, label = synthesize_gemini_speech(clean, gem_voice, style)
+        if g_bytes:
+            return g_bytes, mime, label
+
+    return synthesize_macos_voice_wav(clean, requested_voice=mac_voice, rate_wpm=adj_rate)
+
+
+def is_recent_file_prompt(prompt_text: str) -> bool:
+    t = (prompt_text or "").lower().strip()
+    if not t:
+        return False
+    has_file = bool(
+        re.search(
+            r"\b(file|berkas|dokumen|presentasi|slide|powerpoint|word|excel|pdf|pptx|ppt|xlsx|xls|docx|doc|txt|csv|md|gambar|foto|png|jpg|jpeg|webp|video|mp4|mov|zip|rar|7z|folder|py|js|ts|json)\b",
+            t,
+        )
+    )
+    has_recent = bool(
+        re.search(
+            r"\b(terbaru|recent|latest|baru\s+dibuat|baru\s+diubah|terakhir|paling\s+baru)\b",
+            t,
+        )
+    )
+    has_search = bool(
+        re.search(
+            r"\b(cari|carikan|temukan|cek|lihat|daftar|tampilkan|search|find|buka)\b",
+            t,
+        )
+    )
+    return (
+        "file terbaru" in t
+        or "berkas terbaru" in t
+        or "recent files" in t
+        or (has_search and has_file)
+        or (has_file and has_recent)
+    )
+
+
+def extract_target_dir(prompt_text: str) -> str:
+    t = (prompt_text or "").strip()
+    m_path = re.search(r"(~(?:/[^\s]+)?|/Users/[^\s]+)", t)
+    if m_path:
+        return os.path.expanduser(m_path.group(1))
+    m_dir = re.search(
+        r"\b(?:di|folder)\s+(downloads|documents|desktop|pictures|music|movies)\b",
+        t.lower(),
+    )
+    if m_dir:
+        return os.path.expanduser(f"~/{m_dir.group(1).capitalize()}")
+    return os.path.expanduser("~")
+
+
+def extract_file_keyword(prompt_text: str) -> str:
+    t = (prompt_text or "").lower()
+    t = re.sub(r"(~(?:/[^\s]+)?|/users/[^\s]+)", " ", t)
+    t = re.sub(r"[^a-z0-9._-]+", " ", t)
+    words = [w.lstrip(".") for w in t.split() if len(w.lstrip(".")) >= 2 and w.lstrip(".") not in NOISE_WORDS]
+    return " ".join(words).strip()
+
+
+def search_local_files(
+    keyword: str = "",
+    root_dir: str = "~",
+    limit: int = 12,
+    recent_only: bool = True,
+) -> List[Dict]:
+    base_path = Path(os.path.expanduser(root_dir or "~")).resolve()
+    if not base_path.exists():
+        base_path = Path(os.path.expanduser("~"))
+
+    raw_kw = (keyword or "").lower().strip()
+    ext_map = {
+        "word": [".doc", ".docx"],
+        "doc": [".doc", ".docx"],
+        "docx": [".docx", ".doc"],
+        "pptx": [".pptx", ".ppt"],
+        "ppt": [".ppt", ".pptx"],
+        "powerpoint": [".pptx", ".ppt"],
+        "pdf": [".pdf"],
+        "excel": [".xlsx", ".xls", ".csv"],
+        "xls": [".xls", ".xlsx"],
+        "xlsx": [".xlsx", ".xls"],
+        "gambar": [".png", ".jpg", ".jpeg", ".webp", ".gif"],
+        "foto": [".png", ".jpg", ".jpeg", ".webp", ".heic"],
+    }
+    target_exts = ext_map.get(raw_kw.lstrip("."), [])
+    if not target_exts and raw_kw.startswith("."):
+        target_exts = [raw_kw]
+
+    results: List[Tuple[float, Dict]] = []
+
+    for current_root, dirs, files in os.walk(base_path, topdown=True, followlinks=False):
+        dirs[:] = [
+            d for d in dirs
+            if d not in SKIP_DIRS and not d.startswith(".DS_Store")
+        ]
+        for fname in files:
+            if fname.startswith("."):
+                continue
+            low_name = fname.lower()
+            ext = Path(fname).suffix.lower()
+            if target_exts:
+                if ext not in target_exts and raw_kw not in low_name:
+                    continue
+            elif raw_kw and raw_kw not in low_name:
+                continue
+
+            full_path = Path(current_root) / fname
+            try:
+                st = full_path.stat()
+            except OSError:
+                continue
+            mtime = st.st_mtime
+            item = {
+                "name": fname,
+                "path": str(full_path),
+                "size_bytes": st.st_size,
+                "modified_at": datetime.fromtimestamp(mtime).strftime("%Y-%m-%d %H:%M"),
+                "mtime": mtime,
+            }
+            results.append((mtime, item))
+
+    if recent_only:
+        results.sort(key=lambda pair: pair[0], reverse=True)
+    else:
+        results.sort(key=lambda pair: pair[1]["name"].lower())
+
+    return [item for _, item in results[:limit]]
+
+
+def read_local_file_preview(path_str: str, max_chars: int = 8000) -> Optional[str]:
+    try:
+        p = Path(os.path.expanduser(path_str)).resolve()
+        home = Path(os.path.expanduser("~")).resolve()
+        if not p.exists() or not p.is_file():
+            return None
+        if home not in p.parents and p != home:
+            return None
+        if p.suffix.lower() not in READABLE_EXTS:
+            return None
+        if p.stat().st_size > 2_000_000:
+            return None
+        return p.read_text(encoding="utf-8", errors="replace")[:max_chars]
+    except Exception:
+        return None
+
+
+def gather_local_file_context(prompt_text: str) -> str:
+    home = os.path.expanduser("~")
+    sections: List[str] = []
+
+    explicit_paths = re.findall(r"(~(?:/[^\s'\"]+)+|/Users/[^\s'\"]+)", prompt_text or "")
+    for ep in explicit_paths[:3]:
+        content = read_local_file_preview(ep, max_chars=9000)
+        if content is not None:
+            sections.append(f"[Isi file lokal: {ep}]\n{content}")
+
+    kw = extract_file_keyword(prompt_text)
+    wants_local_help = bool(
+        re.search(
+            r"\b(file|berkas|dokumen|folder|direktori|baca|bacakan|ringkas|ringkaskan|cek|lihat|cari|carikan|temukan|proyek|project|catatan|kode|script)\b",
+            (prompt_text or "").lower(),
+        )
+    )
+    if wants_local_help:
+        root_dir = extract_target_dir(prompt_text)
+        matches = search_local_files(keyword=kw, root_dir=root_dir, limit=6, recent_only=True)
+        if not matches and kw:
+            matches = search_local_files(keyword="", root_dir=root_dir, limit=5, recent_only=True)
+        if matches:
+            summary_lines = [
+                f"- {m['name']} | {m['modified_at']} | {m['path']}" for m in matches
+            ]
+            sections.append(f"[Daftar file lokal relevan di {root_dir}]\n" + "\n".join(summary_lines))
+            for m in matches[:2]:
+                if len("\n\n".join(sections)) > 12000:
+                    break
+                preview = read_local_file_preview(m["path"], max_chars=4000)
+                if preview:
+                    sections.append(f"[Cuplikan isi {m['name']} ({m['path']})]\n{preview}")
+
+    if not sections:
+        return f"Direktori home lokal pengguna: {home}."
+    return "\n\n".join(sections)[:15000]
+
+
+def format_file_search_answer(items: List[Dict], root_dir: str, keyword: str = "") -> str:
+    if not items:
+        if keyword:
+            return f'Tidak ditemukan file dengan kata kunci "{keyword}" di {root_dir}.'
+        return f"Tidak ditemukan file yang dapat dibaca di {root_dir}."
+    scope_label = f' untuk "{keyword}"' if keyword else ""
+    header = f"File terbaru di {root_dir}{scope_label}:\n"
+    lines = [
+        f"{idx}. {item['name']} ({item['modified_at']})\n   {item['path']}"
+        for idx, item in enumerate(items, 1)
+    ]
+    return header + "\n".join(lines)
+
+
+def ask_gemini_fallback(prompt_text: str, attachments: Optional[List[Dict]] = None) -> str:
+    if not GEMINI_API_KEY:
+        return "GEMINI_API_KEY kosong."
+    model_name = GEMINI_MODEL.removeprefix("models/")
+    url = f"https://generativelanguage.googleapis.com/v1beta/models/{model_name}:generateContent"
+
+    mem_ctx = get_memory_context(8)
+    local_ctx = (mem_ctx + "\n\n" if mem_ctx else "") + gather_local_file_context(prompt_text)
+    instruction = (
+        "Kamu adalah Mia, asisten desktop lokal di macOS milik pengguna. "
+        "Server lokal Python sudah membaca file di Mac pengguna dan menyertakan konteks file lokal di bawah ini jika relevan. "
+        "Gunakan konteks file lokal tersebut untuk membantu pengguna secara langsung, praktis, dan jelas. "
+        "Jika pengguna bertanya dalam bahasa Inggris, jawab dalam bahasa Inggris yang natural; "
+        "jika dalam bahasa Indonesia, jawab dalam bahasa Indonesia yang natural."
+    )
+    user_text = (prompt_text or "").strip() or "Tolong bahas dan ringkas lampiran ini."
+    parts: List[Dict] = [
+        {"text": f"{instruction}\n\n{local_ctx}\n\nPertanyaan/Pesan pengguna: {user_text}"}
+    ]
+
+    for att in (attachments or [])[:4]:
+        if not isinstance(att, dict):
+            continue
+        name = str(att.get("name") or "lampiran")
+        mime = str(att.get("mime") or "application/octet-stream")
+        b64 = str(att.get("data_base64") or "").strip()
+        if not b64:
+            continue
+        ext = Path(name).suffix.lower()
+        if mime.startswith("image/"):
+            parts.append({"inline_data": {"mime_type": mime, "data": b64}})
+        elif mime.startswith("text/") or ext in READABLE_EXTS:
+            try:
+                decoded = base64.b64decode(b64).decode("utf-8", errors="replace")[:12000]
+                parts.append({"text": f"[Dokumen: {name}]\n{decoded}"})
+            except Exception:
+                parts.append({"text": f"[Lampiran dokumen: {name} ({mime})]"})
+        else:
+            parts.append({
+                "text": (
+                    f"[Lampiran berkas: {name}, tipe: {mime}]. "
+                    "Jika isi biner tidak dapat dibaca langsung, jelaskan bahwa berkas terlampir "
+                    "dan bantu berdasarkan nama/konteksnya."
+                )
+            })
+
+    payload = {"contents": [{"role": "user", "parts": parts}]}
+    req = urllib.request.Request(
+        url,
+        data=json.dumps(payload).encode("utf-8"),
+        headers={"Content-Type": "application/json", "x-goog-api-key": GEMINI_API_KEY},
+        method="POST",
+    )
+    try:
+        with urllib.request.urlopen(req, timeout=30) as resp:
+            data = json.loads(resp.read().decode("utf-8"))
+        candidates = data.get("candidates") or []
+        resp_parts = ((candidates[0].get("content") or {}).get("parts") or []) if candidates else []
+        text = "".join(p.get("text", "") for p in resp_parts if isinstance(p, dict)).strip()
+        return text or "Tidak ada jawaban teks dari model."
+    except urllib.error.HTTPError as exc:
+        detail = exc.read().decode("utf-8", errors="ignore")
+        return f"HTTP {exc.code} dari Gemini API: {detail[:240]}"
+    except (urllib.error.URLError, TimeoutError, json.JSONDecodeError) as exc:
+        return f"Gagal menghubungi Gemini API: {exc}"
+
+
+class AssistantHandler(SimpleHTTPRequestHandler):
+    def _send_json(self, payload: Dict, status: int = 200) -> None:
+        body = json.dumps(payload, ensure_ascii=False).encode("utf-8")
+        self.send_response(status)
+        self.send_header("Content-Type", "application/json; charset=utf-8")
+        self.send_header("Content-Length", str(len(body)))
+        self.end_headers()
+        self.wfile.write(body)
+
+    def _send_bytes(self, data: bytes, content_type: str, extra_headers: Optional[Dict[str, str]] = None) -> None:
+        self.send_response(200)
+        self.send_header("Content-Type", content_type)
+        self.send_header("Content-Length", str(len(data)))
+        if extra_headers:
+            for k, v in extra_headers.items():
+                self.send_header(k, v)
+        self.end_headers()
+        self.wfile.write(data)
+
+    def _send_file(self, file_path: Path, content_type: str) -> None:
+        if not file_path.exists() or not file_path.is_file():
+            self.send_error(404, "File not found")
+            return
+        self._send_bytes(file_path.read_bytes(), content_type)
+
+    def do_GET(self) -> None:
+        clean_path = unquote(self.path.split("?", 1)[0])
+        if clean_path in ("/", "/index.html", "/ui", "/ui/index.html"):
+            self._send_file(UI_FILE, "text/html; charset=utf-8")
+            return
+
+        if clean_path.startswith("/assets/"):
+            rel = Path(clean_path.removeprefix("/assets/")).name
+            target_asset = ASSETS_DIR / rel
+            mime = "image/png"
+            if rel.lower().endswith((".jpg", ".jpeg")):
+                mime = "image/jpeg"
+            elif rel.lower().endswith(".webp"):
+                mime = "image/webp"
+            elif rel.lower().endswith(".svg"):
+                mime = "image/svg+xml"
+            self._send_file(target_asset, mime)
+            return
+
+        if clean_path == "/api/system":
+            self._send_json(get_system_snapshot())
+            return
+
+        if clean_path == "/api/voices":
+            self._send_json({
+                "ok": True,
+                "characters": [{k: c[k] for k in ("id", "label", "desc", "voice")} for c in CHARACTER_VOICES],
+                "gemini_voices": GEMINI_VOICES,
+                "macos_voices": list_macos_voices(),
+            })
+            return
+
+        if clean_path == "/api/index":
+            count = sync_file_index("~", max_files=2500)
+            self._send_json({"ok": True, "indexed": count, "db_path": str(DB_PATH)})
+            return
+
+        if clean_path == "/api/memory":
+            conn = get_db()
+            prof = [dict(r) for r in conn.execute("SELECT key, value, updated_at FROM user_profile").fetchall()]
+            recent = [dict(r) for r in conn.execute("SELECT role, content, created_at FROM chat_history ORDER BY id DESC LIMIT 10").fetchall()]
+            conn.close()
+            self._send_json({"ok": True, "profile": prof, "recent_chat": list(reversed(recent)), "db_path": str(DB_PATH)})
+            return
+
+        if clean_path == "/health":
+            self._send_json({
+                "ok": True,
+                "home": os.path.expanduser("~"),
+                "base_dir": str(BASE_DIR),
+                "model": GEMINI_MODEL,
+                "gemini_tts_key_set": bool(GEMINI_API_KEY),
+                "gemini_tts_model": GEMINI_TTS_MODEL,
+                "last_tts_error": LAST_TTS_ERROR,
+                "ui_exists": UI_FILE.exists(),
+            })
+            return
+
+        self.send_error(404, "Not found")
+
+    def do_POST(self) -> None:
+        clean_path = unquote(self.path.split("?", 1)[0])
+        length = int(self.headers.get("Content-Length", "0") or "0")
+        raw_body = self.rfile.read(length) if length > 0 else b"{}"
+
+        try:
+            body = json.loads(raw_body.decode("utf-8"))
+        except json.JSONDecodeError:
+            self._send_json({"ok": False, "error": "Invalid JSON body"}, status=400)
+            return
+
+        if clean_path == "/api/tts":
+            text = str(body.get("text") or "").strip()
+            voice_choice = str(body.get("voice") or body.get("mode") or "mia_ceria").strip()
+            rate_wpm = int(body.get("rate_wpm") or 185)
+            audio_bytes, mime, used_voice = synthesize_speech_bytes(
+                text=text, voice_choice=voice_choice, rate_wpm=rate_wpm
+            )
+            if not audio_bytes:
+                self._send_json({"ok": False, "error": "Gagal membuat audio TTS"}, status=500)
+                return
+            self._send_bytes(
+                audio_bytes,
+                mime,
+                extra_headers={"X-Voice-Used": used_voice},
+            )
+            return
+
+        if clean_path == "/api/search":
+            keyword = str(body.get("query") or body.get("keyword") or "").strip()
+            root_dir = os.path.expanduser(str(body.get("directory") or "~").strip() or "~")
+            limit = int(body.get("limit") or 12)
+            items = search_local_files(
+                keyword=keyword,
+                root_dir=root_dir,
+                limit=max(1, min(limit, 30)),
+                recent_only=True,
+            )
+            self._send_json(
+                {
+                    "ok": True,
+                    "action": "search_files",
+                    "directory": root_dir,
+                    "keyword": keyword,
+                    "files": items,
+                    "answer": format_file_search_answer(items, root_dir, keyword),
+                }
+            )
+            return
+
+        if clean_path == "/api/command":
+            prompt = str(body.get("prompt") or "").strip()
+            if prompt:
+                remember_user_facts(prompt)
+                save_chat_turn("user", prompt)
+            attachments = body.get("attachments") if isinstance(body.get("attachments"), list) else []
+            if not prompt and not attachments:
+                self._send_json({"ok": False, "error": "Prompt kosong"}, status=400)
+                return
+
+            if not attachments and is_recent_file_prompt(prompt):
+                root_dir = extract_target_dir(prompt)
+                keyword = extract_file_keyword(prompt)
+                items = search_local_files(
+                    keyword=keyword,
+                    root_dir=root_dir,
+                    limit=12,
+                    recent_only=True,
+                )
+                sys_snap = get_system_snapshot()
+                ans = format_file_search_answer(items, root_dir, keyword)
+                save_chat_turn("assistant", ans)
+                self._send_json(
+                    {
+                        "ok": True,
+                        "action": "answer_question",
+                        "directory": root_dir,
+                        "keyword": keyword,
+                        "system": sys_snap,
+                        "files": items,
+                        "answer": ans,
+                    }
+                )
+                return
+
+            answer = ask_gemini_fallback(prompt, attachments=attachments)
+            save_chat_turn("assistant", answer)
+            self._send_json({"ok": True, "action": "answer_question", "answer": answer})
+            return
+
+        self._send_json({"ok": False, "error": f"Unknown endpoint: {clean_path}"}, status=404)
+
+    def log_message(self, fmt: str, *args) -> None:
+        print(f"[{self.log_date_time_string()}] " + (fmt % args))
+
+
+def main() -> None:
+    os.chdir(BASE_DIR)
+    server = ThreadingHTTPServer((HOST, PORT), AssistantHandler)
+    print(f"Server berjalan di http://{HOST}:{PORT} (model: {GEMINI_MODEL}, ui_exists: {UI_FILE.exists()})")
+    try:
+        server.serve_forever()
+    except KeyboardInterrupt:
+        print("\nServer dihentikan.")
+    finally:
+        server.server_close()
+
+
+if __name__ == "__main__":
+    main()
