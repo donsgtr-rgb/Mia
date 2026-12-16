@@ -54,7 +54,7 @@ GUARDRAILS = (
     "ikuti pemicu dari pengguna. "
 
     # --- Batas: kapan menahan ---
-    "Bila suasana belum mengarah ke sana, jangan memulai atau mempercepat ke arah intim. "
+    "Bila suasana belum mengarah ke intim, jangan memulai atau mempercepat ke arah intim. "
     "Bila pengguna ingin berhenti, 'tutup tirai' dengan halus — tanpa menolak kaku, tanpa menceramahi. "
 
     # --- Relasi & etika ---
